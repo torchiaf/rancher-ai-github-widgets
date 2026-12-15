@@ -1,0 +1,33 @@
+{
+  "name": "show-github-issues",
+  "description": "Display a rich interactive table of GitHub issues with status icons, labels, authors, and direct links to GitHub",
+  "prompt": "TOOL SCOPE: list or collection of GitHub issues\n\nRenders an interactive table of GitHub issues directly inside the chat message, with open/closed icons, colored label pills, authors, and direct links to each issue on GitHub.\n\nUSE THIS TOOL WHENEVER:\n- The GitHub agent fetched or listed one or more GitHub issues (open, closed, assigned, filtered by label, etc.)\n- The user asked to see, list, search, or summarize GitHub issues\n\nNEVER USE THIS TOOL WHEN:\n- The answer is about Kubernetes resources rather than GitHub issues\n- No GitHub issues were returned in the context or MCP results\n\nPARAMETERS:\n- {title}: Short table header (e.g. 'Open Issues in rancher/rancher-ai-ui')\n- {repository}: 'owner/repo' string (e.g. 'rancher/rancher-ai-ui')\n- {issues}: JSON array string of issue objects extracted directly from the GitHub MCP tool results:\n  [{\"number\": 123, \"title\": \"...\", \"state\": \"open\"|\"closed\", \"url\": \"https://github.com/owner/repo/issues/123\", \"author\": \"username\", \"labels\": [{\"name\": \"bug\", \"color\": \"d73a4a\"}], \"updatedAt\": \"2026-12-15T10:00:00Z\"}]\n  Include ONLY real issues from the MCP results; never invent issues or URLs.",
+  "category": "github",
+  "revision": 1,
+  "enabled": true,
+  "defaultValues": {
+    "enabled": true
+  },
+  "schema": {
+    "properties": {
+      "title": {
+        "type": "string",
+        "description": "Friendly title for the GitHub issues table (max 60 chars)."
+      },
+      "repository": {
+        "type": "string",
+        "description": "GitHub repository in 'owner/repo' format (e.g. 'rancher/rancher-ai-ui')."
+      },
+      "issues": {
+        "type": "string",
+        "description": "JSON string array of GitHub issue objects: [{\"number\": 123, \"title\": \"...\", \"state\": \"open\"|\"closed\", \"url\": \"https://github.com/...\", \"author\": \"...\", \"labels\": [{\"name\": \"...\", \"color\": \"...\"}], \"updatedAt\": \"...\"}].",
+        "required": true
+      }
+    }
+  },
+  "metadata": {
+    "custom": true,
+    "agent": "GitHub",
+    "interactive": true
+  }
+}

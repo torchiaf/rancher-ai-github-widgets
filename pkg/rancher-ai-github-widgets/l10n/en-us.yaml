@@ -1,0 +1,11 @@
+aiConfig:
+  form:
+    section:
+      tools:
+        fields:
+          tools:
+            name:
+              show-github-issues: GitHub Issues
+            show-github-issues:
+              detail: 'Display an interactive table of GitHub issues directly inside the chat message, with open/closed status icons, colored labels, authors, and direct links to GitHub.'
+              usage: 'Automatically rendered when the GitHub AI agent lists or searches GitHub issues. Click any issue title or repository header to open it on GitHub, or filter between All, Open, and Closed issues.'
