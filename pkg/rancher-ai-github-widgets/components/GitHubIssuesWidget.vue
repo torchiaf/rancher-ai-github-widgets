@@ -26,14 +26,263 @@ interface ToolCall {
   };
 }
 
+interface HarnessStepDef {
+  id: string;
+  title: string;
+  description: string;
+  dependsOn: string[];
+  requires: string[];
+  defaultEnabled: boolean;
+}
+
+interface HarnessLoopDef {
+  from: string;
+  to: string;
+}
+
+const HARNESS_CONFIG_URLS = [
+  '/k8s/clusters/local/api/v1/namespaces/rancher-harness/services/http:rancher-harness:80/proxy/api/config',
+  '/api/v1/namespaces/rancher-harness/services/http:rancher-harness:80/proxy/api/config',
+];
+
 const props = defineProps({
   tool: {
     type:    Object as PropType<ToolCall>,
     default: () => ({ toolName: 'show-github-issues' }),
   },
+  disabled: {
+    type:    Boolean,
+    default: false,
+  },
 });
 
+const emit = defineEmits(['action']);
+
 const stateFilter = ref<'all' | 'open' | 'closed'>('all');
+const activeReworkKey = ref<string | null>(null);
+const loadingPipeline = ref(false);
+const pipelineLoaded = ref(false);
+const pipelineSteps = ref<HarnessStepDef[]>([]);
+const pipelineLoop = ref<HarnessLoopDef | null>(null);
+
+const reworkNotes = ref('');
+const reworkSteps = ref<Record<string, boolean>>({});
+
+const pipelineLayers = computed<HarnessStepDef[][]>(() => {
+  const steps = pipelineSteps.value;
+
+  if (!steps.length) {
+    return [];
+  }
+
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const depthMemo = new Map<string, number>();
+
+  const getDepth = (id: string, visiting = new Set<string>()): number => {
+    if (depthMemo.has(id)) {
+      return depthMemo.get(id)!;
+    }
+
+    if (visiting.has(id)) {
+      return 0;
+    }
+
+    visiting.add(id);
+    const step = byId.get(id);
+    const deps = (step?.dependsOn || []).filter((d) => byId.has(d));
+    const depth = deps.length ? Math.max(...deps.map((d) => getDepth(d, visiting))) + 1 : 0;
+
+    visiting.delete(id);
+    depthMemo.set(id, depth);
+
+    return depth;
+  };
+
+  const layers: HarnessStepDef[][] = [];
+
+  steps.forEach((step) => {
+    const d = getDepth(step.id);
+
+    if (!layers[d]) {
+      layers[d] = [];
+    }
+
+    layers[d].push(step);
+  });
+
+  return layers.filter((layer) => layer && layer.length > 0);
+});
+
+function isLoopStep(stepId: string): boolean {
+  return !!pipelineLoop.value && (pipelineLoop.value.from === stepId || pipelineLoop.value.to === stepId);
+}
+
+function toggleStep(step: HarnessStepDef) {
+  const next = !reworkSteps.value[step.id];
+
+  reworkSteps.value[step.id] = next;
+
+  if (!next) {
+    // Transitively disable steps that require this step
+    let changed = true;
+
+    while (changed) {
+      changed = false;
+
+      for (const s of pipelineSteps.value) {
+        if (reworkSteps.value[s.id] && s.requires.some((req) => !reworkSteps.value[req])) {
+          reworkSteps.value[s.id] = false;
+          changed = true;
+        }
+      }
+    }
+  } else {
+    // Re-enable any required steps when turning this step back on
+    const enableReqs = (s: HarnessStepDef) => {
+      s.requires.forEach((reqId) => {
+        if (!reworkSteps.value[reqId]) {
+          reworkSteps.value[reqId] = true;
+          const reqStep = pipelineSteps.value.find((candidate) => candidate.id === reqId);
+
+          if (reqStep) {
+            enableReqs(reqStep);
+          }
+        }
+      });
+    };
+
+    enableReqs(step);
+  }
+}
+
+async function loadHarnessPipeline() {
+  if (pipelineLoaded.value || loadingPipeline.value) {
+    return;
+  }
+
+  loadingPipeline.value = true;
+
+  try {
+    let data: any = null;
+
+    for (const url of HARNESS_CONFIG_URLS) {
+      try {
+        const res = await fetch(url);
+
+        if (res.ok) {
+          data = await res.json();
+          break;
+        }
+      } catch {
+        // Try next URL
+      }
+    }
+
+    if (data) {
+      const agentsByName: Record<string, any> = {};
+
+      if (Array.isArray(data.agents)) {
+        data.agents.forEach((a: any) => {
+          if (a?.name) {
+            agentsByName[a.name] = a;
+          }
+        });
+      }
+
+      const enabledDefaults: Record<string, boolean> = data.enabled || {};
+
+      pipelineSteps.value = Array.isArray(data.steps) ? data.steps.map((s: any) => {
+        const id = s.id || s.name || s.agent;
+        const agent = agentsByName[s.agent];
+
+        return {
+          id,
+          title:          s.title || agent?.title || id,
+          description:    agent?.description || '',
+          dependsOn:      Array.isArray(s.dependsOn) ? s.dependsOn : [],
+          requires:       Array.isArray(s.requires) ? s.requires : [],
+          defaultEnabled: enabledDefaults[id] !== undefined ? !!enabledDefaults[id] : true,
+        };
+      }) : [];
+
+      pipelineLoop.value = data.loop?.from && data.loop?.to ? {
+        from: data.loop.from,
+        to:   data.loop.to,
+      } : null;
+    }
+  } finally {
+    loadingPipeline.value = false;
+    pipelineLoaded.value = true;
+  }
+}
+
+function initForm() {
+  reworkNotes.value = '';
+
+  const nextSteps: Record<string, boolean> = {};
+
+  pipelineSteps.value.forEach((step) => {
+    nextSteps[step.id] = step.defaultEnabled;
+  });
+  reworkSteps.value = nextSteps;
+}
+
+async function toggleRework(key: string) {
+  if (props.disabled) {
+    return;
+  }
+
+  if (activeReworkKey.value === key) {
+    activeReworkKey.value = null;
+
+    return;
+  }
+
+  activeReworkKey.value = key;
+  await loadHarnessPipeline();
+  initForm();
+}
+
+function submitRework(issue: GitHubIssue) {
+  if (props.disabled) {
+    return;
+  }
+
+  const url = issueUrl(issue);
+  const parts: string[] = [
+    `Rework ${ url || `#${ issue.number } (${ issue.title })` } using Rancher Harness (startRun).`,
+  ];
+
+  if (reworkNotes.value.trim()) {
+    parts.push(`Notes / requested changes: ${ reworkNotes.value.trim() }`);
+  }
+
+  if (url) {
+    parts.push(`Inputs: ${ JSON.stringify({ issue: url }) }`);
+  }
+
+  const stepOverrides: Record<string, boolean> = {};
+
+  pipelineSteps.value.forEach((step) => {
+    if (reworkSteps.value[step.id] !== undefined && reworkSteps.value[step.id] !== step.defaultEnabled) {
+      stepOverrides[step.id] = reworkSteps.value[step.id];
+    }
+  });
+
+  if (Object.keys(stepOverrides).length) {
+    parts.push(`Steps enabled overrides: ${ JSON.stringify(stepOverrides) }`);
+  }
+
+  activeReworkKey.value = null;
+
+  emit('action', {
+    type:        'select',
+    value:       parts.join('\n'),
+    summary:     `Rework #${ issue.number } with Rancher Harness`,
+    autoConfirm: true,
+    agent:       'rancher-harness',
+  });
+}
 
 function parseIssues(raw: GitHubIssue[] | string | undefined): GitHubIssue[] {
   if (Array.isArray(raw)) {
@@ -221,89 +470,181 @@ function issueUrl(issue: GitHubIssue): string {
       <div
         v-for="(issue, idx) in filteredIssues"
         :key="`${ issue.number }-${ idx }`"
-        class="gh-issue-row"
+        class="gh-issue-item"
       >
-        <span
-          class="gh-issue-state"
-          :class="(issue.state || 'open').toLowerCase() === 'closed' ? 'is-closed' : 'is-open'"
-          :title="(issue.state || 'open').toLowerCase() === 'closed' ? 'Closed' : 'Open'"
-        >
-          <svg
-            v-if="(issue.state || 'open').toLowerCase() === 'closed'"
-            viewBox="0 0 16 16"
-            width="15"
-            height="15"
-            aria-hidden="true"
+        <div class="gh-issue-row">
+          <span
+            class="gh-issue-state"
+            :class="(issue.state || 'open').toLowerCase() === 'closed' ? 'is-closed' : 'is-open'"
+            :title="(issue.state || 'open').toLowerCase() === 'closed' ? 'Closed' : 'Open'"
           >
-            <path
-              fill="currentColor"
-              d="M11.28 6.78a.75.75 0 0 0-1.06-1.06L7.25 8.69 5.78 7.22a.75.75 0 0 0-1.06 1.06l2 2a.75.75 0 0 0 1.06 0l3.5-3.5ZM16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0Zm-1.5 0a6.5 6.5 0 1 0-13 0 6.5 6.5 0 0 0 13 0Z"
-            />
-          </svg>
-          <svg
-            v-else
-            viewBox="0 0 16 16"
-            width="15"
-            height="15"
-            aria-hidden="true"
-          >
-            <path
-              fill="currentColor"
-              d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"
-            />
-            <path
-              fill="currentColor"
-              d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z"
-            />
-          </svg>
-        </span>
-
-        <div class="gh-issue-main">
-          <div class="gh-issue-headline">
-            <a
-              v-if="issueUrl(issue)"
-              :href="issueUrl(issue)"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="gh-issue-link"
+            <svg
+              v-if="(issue.state || 'open').toLowerCase() === 'closed'"
+              viewBox="0 0 16 16"
+              width="15"
+              height="15"
+              aria-hidden="true"
             >
-              <span class="gh-issue-number">#{{ issue.number }}</span>
-              <span class="gh-issue-title">{{ issue.title }}</span>
-              <i class="icon icon-external-link gh-external-icon" />
-            </a>
-            <span
+              <path
+                fill="currentColor"
+                d="M11.28 6.78a.75.75 0 0 0-1.06-1.06L7.25 8.69 5.78 7.22a.75.75 0 0 0-1.06 1.06l2 2a.75.75 0 0 0 1.06 0l3.5-3.5ZM16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0Zm-1.5 0a6.5 6.5 0 1 0-13 0 6.5 6.5 0 0 0 13 0Z"
+              />
+            </svg>
+            <svg
               v-else
-              class="gh-issue-link"
+              viewBox="0 0 16 16"
+              width="15"
+              height="15"
+              aria-hidden="true"
             >
-              <span class="gh-issue-number">#{{ issue.number }}</span>
-              <span class="gh-issue-title">{{ issue.title }}</span>
-            </span>
+              <path
+                fill="currentColor"
+                d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z"
+              />
+              <path
+                fill="currentColor"
+                d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z"
+              />
+            </svg>
+          </span>
+
+          <div class="gh-issue-main">
+            <div class="gh-issue-headline">
+              <a
+                v-if="issueUrl(issue)"
+                :href="issueUrl(issue)"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="gh-issue-link"
+              >
+                <span class="gh-issue-number">#{{ issue.number }}</span>
+                <span class="gh-issue-title">{{ issue.title }}</span>
+                <i class="icon icon-external-link gh-external-icon" />
+              </a>
+              <span
+                v-else
+                class="gh-issue-link"
+              >
+                <span class="gh-issue-number">#{{ issue.number }}</span>
+                <span class="gh-issue-title">{{ issue.title }}</span>
+              </span>
+            </div>
+
+            <div
+              v-if="(issue.labels && issue.labels.length) || issue.author || issue.updatedAt"
+              class="gh-issue-meta"
+            >
+              <span
+                v-for="(rawLabel, lIdx) in (issue.labels || []).slice(0, 4)"
+                :key="lIdx"
+                class="gh-issue-label"
+                :style="labelStyle(normalizeLabel(rawLabel).color)"
+              >
+                {{ normalizeLabel(rawLabel).name }}
+              </span>
+              <span
+                v-if="issue.author"
+                class="gh-issue-author"
+              >
+                @{{ issue.author }}
+              </span>
+              <span
+                v-if="issue.updatedAt"
+                class="gh-issue-date"
+              >
+                {{ formatDate(issue.updatedAt) }}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="gh-rework-btn"
+            :class="{ active: activeReworkKey === `${ issue.number }-${ idx }` }"
+            :disabled="props.disabled"
+            title="Rework with Rancher Harness"
+            data-testid="rancher-ai-github-rework-btn"
+            @click="toggleRework(`${ issue.number }-${ idx }`)"
+          >
+            <i class="icon icon-ai" />
+            <span>Rework</span>
+          </button>
+        </div>
+
+        <div
+          v-if="activeReworkKey === `${ issue.number }-${ idx }`"
+          class="gh-rework-form"
+          data-testid="rancher-ai-github-rework-form"
+        >
+          <div class="gh-rework-field">
+            <label class="gh-rework-label">What should Rancher Harness change?</label>
+            <textarea
+              v-model="reworkNotes"
+              class="gh-rework-textarea"
+              rows="2"
+              placeholder="Describe the changes, fixes, or review feedback to apply..."
+            />
           </div>
 
           <div
-            v-if="(issue.labels && issue.labels.length) || issue.author || issue.updatedAt"
-            class="gh-issue-meta"
+            v-if="pipelineLayers.length"
+            class="gh-rework-field"
           >
-            <span
-              v-for="(rawLabel, lIdx) in (issue.labels || []).slice(0, 4)"
-              :key="lIdx"
-              class="gh-issue-label"
-              :style="labelStyle(normalizeLabel(rawLabel).color)"
+            <label class="gh-rework-label">Pipeline preview (click a step to disable / enable)</label>
+            <div class="gh-pipeline-graph">
+              <template
+                v-for="(layer, lIdx) in pipelineLayers"
+                :key="lIdx"
+              >
+                <div class="gh-pipeline-stage">
+                  <button
+                    v-for="step in layer"
+                    :key="step.id"
+                    type="button"
+                    class="gh-pipeline-node"
+                    :class="{ disabled: !reworkSteps[step.id] }"
+                    :title="step.description ? `${ step.title }: ${ step.description } (click to toggle)` : `${ step.title } (click to toggle)`"
+                    @click="toggleStep(step)"
+                  >
+                    <span
+                      class="gh-node-dot"
+                      :class="{ off: !reworkSteps[step.id] }"
+                    />
+                    <span class="gh-node-title">{{ step.title }}</span>
+                    <span
+                      v-if="isLoopStep(step.id)"
+                      class="gh-node-loop"
+                      title="Feedback loop step"
+                    >↻</span>
+                  </button>
+                </div>
+                <span
+                  v-if="lIdx < pipelineLayers.length - 1"
+                  class="gh-pipeline-arrow"
+                  aria-hidden="true"
+                >→</span>
+              </template>
+            </div>
+          </div>
+
+          <div class="gh-rework-actions">
+            <button
+              type="button"
+              class="gh-action-cancel"
+              @click="activeReworkKey = null"
             >
-              {{ normalizeLabel(rawLabel).name }}
-            </span>
-            <span
-              v-if="issue.author"
-              class="gh-issue-author"
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="gh-action-submit"
+              :disabled="props.disabled || loadingPipeline"
+              data-testid="rancher-ai-github-rework-submit"
+              @click="submitRework(issue)"
             >
-              @{{ issue.author }}
-            </span>
-            <span
-              v-if="issue.updatedAt"
-              class="gh-issue-date"
-            >
-              {{ formatDate(issue.updatedAt) }}
-            </span>
+              <i class="icon icon-play" />
+              <span>Run Harness</span>
+            </button>
           </div>
         </div>
       </div>
@@ -382,8 +723,10 @@ function issueUrl(issue: GitHubIssue): string {
   background: transparent;
   color: var(--body-text);
   font-size: 11px;
+  min-height: 20px;
+  height: 20px;
   line-height: 1;
-  padding: 3px 8px;
+  padding: 0 8px;
   cursor: pointer;
 
   &.active {
@@ -398,20 +741,216 @@ function issueUrl(issue: GitHubIssue): string {
   flex-direction: column;
 }
 
+.gh-issue-item {
+  border-bottom: 1px solid var(--border);
+
+  &:last-child {
+    border-bottom: none;
+  }
+}
+
 .gh-issue-row {
   display: flex;
   align-items: flex-start;
   gap: 8px;
   padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
   min-width: 0;
-
-  &:last-child {
-    border-bottom: none;
-  }
 
   &:hover {
     background: var(--sortable-table-hover-bg, color-mix(in srgb, var(--primary) 6%, transparent));
+
+    .gh-rework-btn {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
+}
+
+.gh-rework-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  height: 22px;
+  line-height: 1;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--secondary-border, var(--primary));
+  background: var(--secondary, transparent);
+  color: var(--on-secondary, var(--primary));
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease, background-color 150ms ease;
+
+  &:hover:not(:disabled),
+  &.active,
+  &:focus {
+    opacity: 1;
+    pointer-events: auto;
+    background: color-mix(in srgb, var(--primary) 14%, transparent);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+}
+
+.gh-rework-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px dashed var(--border);
+  background: var(--input-bg, var(--body-bg));
+}
+
+.gh-rework-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.gh-rework-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--body-text);
+}
+
+.gh-rework-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--body-bg);
+  color: var(--body-text);
+  font-size: 12px;
+  font-family: inherit;
+  resize: vertical;
+  min-height: 44px;
+}
+
+.gh-pipeline-graph {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--body-bg);
+}
+
+.gh-pipeline-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gh-pipeline-node {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  height: 22px;
+  line-height: 1;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--primary);
+  background: color-mix(in srgb, var(--primary) 12%, var(--body-bg));
+  color: var(--body-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: opacity 150ms ease, border-color 150ms ease, background-color 150ms ease;
+
+  &:hover {
+    background: color-mix(in srgb, var(--primary) 20%, var(--body-bg));
+  }
+
+  &.disabled {
+    border-style: dashed;
+    border-color: var(--border);
+    background: transparent;
+    opacity: 0.55;
+
+    .gh-node-title {
+      text-decoration: line-through;
+    }
+  }
+}
+
+.gh-node-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex: 0 0 auto;
+
+  &.off {
+    background: var(--muted, var(--border));
+  }
+}
+
+.gh-node-title {
+  white-space: nowrap;
+}
+
+.gh-node-loop {
+  font-size: 11px;
+  color: var(--primary);
+  opacity: 0.85;
+}
+
+.gh-pipeline-arrow {
+  color: var(--text-secondary, var(--muted));
+  font-size: 12px;
+  line-height: 1;
+  user-select: none;
+}
+
+.gh-rework-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.gh-action-cancel,
+.gh-action-submit {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  height: 22px;
+  line-height: 1;
+  padding: 0 10px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.gh-action-cancel {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--body-text);
+}
+
+.gh-action-submit {
+  border: 1px solid var(--primary);
+  background: var(--primary);
+  color: var(--primary-text, #fff);
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 }
 
